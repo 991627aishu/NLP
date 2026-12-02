@@ -11,27 +11,73 @@
 
   // ── API ────────────────────────────────────────────────────────────────────
   const inflight = {};
-  async function api(path, { method = "GET", body, form, key, params } = {}) {
-    if (key && inflight[key]) inflight[key].abort();
-    const ctl = new AbortController(); if (key) inflight[key] = ctl;
+  const inflightMeta = {};
+  const getCache = new Map();
+  const GET_CACHE_MAX = 120;
+  const GET_CACHE_TTL_MS = 5 * 60 * 1000;
+
+  function abortKey(key) {
+    if (key && inflight[key]) {
+      inflight[key].abort();
+      delete inflight[key];
+      delete inflightMeta[key];
+    }
+  }
+
+  async function api(path, { method = "GET", body, form, key, params, cache = false } = {}) {
     const url = params ? path + "?" + new URLSearchParams(params) : path;
-    let res;
-    try {
-      res = await fetch(url, { method, signal: ctl.signal, headers: body ? { "content-type": "application/json" } : undefined,
-                               body: body ? JSON.stringify(body) : form });
-    } catch (e) {
-      if (e.name === "AbortError") throw e;
-      showOffline(true); throw new Error(t("backend_offline"));
-    }
-    showOffline(false);
-    let data = {}; try { data = await res.json(); } catch { /* non-JSON */ }
-    if (!res.ok) {
-      if (res.status === 502 || res.status === 504) {
-        throw new Error(data.message || `Render gateway timeout (HTTP ${res.status}): The backend took longer to respond or was waking up. Please retry.`);
+    const isGet = method === "GET" && !body && !form;
+    if (isGet && cache) {
+      const hit = getCache.get(url);
+      if (hit && (Date.now() - hit.ts) < GET_CACHE_TTL_MS) {
+        if (key && inflightMeta[key] && inflightMeta[key].url !== url) abortKey(key);
+        return hit.data;
       }
-      throw new Error(data.message || data.detail || `Request failed (${res.status})`);
+      if (key && inflightMeta[key] && inflightMeta[key].url === url) {
+        return inflightMeta[key].promise;
+      }
     }
-    return data;
+    if (key) abortKey(key);
+    const ctl = new AbortController();
+    if (key) inflight[key] = ctl;
+
+    const reqPromise = (async () => {
+      let res;
+      try {
+        res = await fetch(url, { method, signal: ctl.signal, headers: body ? { "content-type": "application/json" } : undefined,
+                                 body: body ? JSON.stringify(body) : form });
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+        showOffline(true); throw new Error(t("backend_offline"));
+      }
+      showOffline(false);
+      let data = {}; try { data = await res.json(); } catch { /* non-JSON */ }
+      if (!res.ok) {
+        if (res.status === 502 || res.status === 504) {
+          throw new Error(data.message || `Render gateway timeout (HTTP ${res.status}): The backend took longer to respond or was waking up. Please retry.`);
+        }
+        throw new Error(data.message || data.detail || `Request failed (${res.status})`);
+      }
+      if (isGet && cache) {
+        if (getCache.size >= GET_CACHE_MAX) {
+          const oldestKey = getCache.keys().next().value;
+          if (oldestKey !== undefined) getCache.delete(oldestKey);
+        }
+        getCache.set(url, { ts: Date.now(), data });
+      }
+      return data;
+    })();
+
+    if (key) {
+      inflightMeta[key] = { url, promise: reqPromise };
+      reqPromise.finally(() => {
+        if (inflight[key] === ctl) {
+          delete inflight[key];
+          delete inflightMeta[key];
+        }
+      });
+    }
+    return reqPromise;
   }
   function showOffline(on) { const o = $("#offline"); o.hidden = !on; if (on) o.textContent = t("backend_offline"); }
   const debounce = (fn, ms) => { let h; return (...a) => { clearTimeout(h); h = setTimeout(() => fn(...a), ms); }; };
@@ -774,9 +820,10 @@
   }
   function download(href, name) { const a = document.createElement("a"); a.href = href; a.download = name; document.body.append(a); a.click(); a.remove(); }
   async function loadGraph(center) {
-    CENTER = center;
+    const cleanCenter = (center && center !== "undefined" && center !== "null") ? String(center).trim() : "Tridosha";
+    CENTER = cleanCenter || "Tridosha";
     try {
-      GDATA = await api("/api/graph", { key: "graph", params: { center, depth: $("#kg-depth").value, limit: 150, types: [...activeTypes].join(",") } });
+      GDATA = await api("/api/graph", { key: "graph", params: { center: CENTER, depth: $("#kg-depth").value, limit: 150, types: [...activeTypes].join(",") } });
       graph.setData(GDATA.nodes, GDATA.edges, GDATA.center); showNode(GDATA.center); renderList();
     } catch (e) { if (e.name !== "AbortError") $("#kg-panel").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
   }
@@ -788,10 +835,13 @@
       `</tbody></table>${GDATA.truncated ? `<p class="muted">Showing the first ${GDATA.nodes.length} nodes.</p>` : ""}`;
     $("#kg-list").onclick = e => { const b = e.target.closest("[data-n]"); if (b) showNode(b.dataset.n); };
   }
+  let activeNodeId = null;
   async function showNode(id) {
     graph && graph.select(id);
+    if (id === activeNodeId && $("#kg-panel") && $("#kg-panel").innerHTML.trim()) return;
     try {
-      const d = await api("/api/graph/node/" + encodeURIComponent(id), { key: "node" }); const n = d.node;
+      const d = await api("/api/graph/node/" + encodeURIComponent(id), { key: "node", cache: true }); const n = d.node;
+      activeNodeId = id;
       const labels = [["IAST", n.label_iast], ["देवनागरी", n.label_sa_deva], ["हिन्दी", n.label_hi], ["ಕನ್ನಡ", n.label_kn || n.label_kn_script_sanskrit]].filter(x => x[1]);
       const edge = (e, dir) => `<li><b>${esc(e.relation)}</b> ${dir} <button class="btn ghost" style="min-height:32px;padding:2px 6px" data-n="${esc(e.other.id)}">${esc(e.other.label_en || e.other.id)}</button>
         <br><small>${esc(e.source_id)} — ${esc(e.locator || "no locator")}${e.row_count ? ` · ${e.row_count} source rows` : ""}</small>
@@ -825,12 +875,26 @@
     } catch (e) { out.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
   }
   function setupAutocomplete(input, list, onPick) {
-    let items = [], idx = -1;
+    let items = [], idx = -1, lastQuery = "";
     const render = () => { list.hidden = !items.length; input.setAttribute("aria-expanded", String(!!items.length));
       list.innerHTML = items.map((x, i) => `<li role="option" id="ac-${i}" aria-selected="${i === idx}" data-id="${esc(x.id)}"><span>${esc(x.label_en || x.id)}${x.label_hi ? ` · ${esc(x.label_hi)}` : ""}${x.label_kn ? ` · ${esc(x.label_kn)}` : ""}</span><small>${esc(x.node_type)}</small></li>`).join("");
       input.setAttribute("aria-activedescendant", idx >= 0 ? "ac-" + idx : ""); };
-    const run = debounce(async () => { const v = input.value.trim(); if (!v) { items = []; return render(); }
-      try { items = (await api("/api/graph/search", { key: "ac", params: { q: v, limit: 10 } })).results; idx = -1; render(); } catch { } }, 200);
+    const run = debounce(async () => {
+      const v = input.value.trim();
+      if (v.length < 2) {
+        lastQuery = v;
+        abortKey("ac");
+        items = [];
+        return render();
+      }
+      if (v === lastQuery && items.length) return;
+      lastQuery = v;
+      try {
+        items = (await api("/api/graph/search", { key: "ac", cache: true, params: { q: v, limit: 10 } })).results;
+        idx = -1;
+        render();
+      } catch { }
+    }, 300);
     input.addEventListener("input", run);
     input.addEventListener("keydown", e => {
       if (e.key === "ArrowDown") { idx = Math.min(items.length - 1, idx + 1); render(); e.preventDefault(); }
@@ -1050,16 +1114,20 @@
     const graphRows = graphConn.map(gc => {
       const revClass = gc.review_status === "grounded_by_code_text" ? "ok" : "unrev";
       const revLabel = (gc.review_status || "unreviewed").replace(/_/g, " ");
+      const srcLabel = gc.source_concept || gc.source_label || gc.source_node || gc.concept || "Concept";
+      const relLabel = gc.relationship || gc.relation || "related_to";
+      const tgtLabel = gc.target_concept || gc.target_label || gc.target_node || "Concept";
+      const exploreId = gc.explore_node_id || gc.target_node_id || gc.target_node || gc.source_node || gc.target_concept || gc.concept || "Tridosha";
       return `
         <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--surface);border:1px solid var(--line);border-radius:8px;gap:10px;flex-wrap:wrap">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <strong>${esc(gc.source_concept)}</strong>
-            <span class="mono" style="font-size:.8rem;color:var(--clay)">—[${esc(gc.relationship)}]→</span>
-            <strong>${esc(gc.target_concept)}</strong>
+            <strong>${esc(srcLabel)}</strong>
+            <span class="mono" style="font-size:.8rem;color:var(--clay)">—[${esc(relLabel)}]→</span>
+            <strong>${esc(tgtLabel)}</strong>
             <span class="badge ${revClass}" style="font-size:.72rem">${esc(revLabel)}</span>
           </div>
           <div>
-            <a href="#/graph?center=${encodeURIComponent(gc.target_node_id || gc.target_concept)}" class="btn ghost" style="padding:2px 10px;font-size:.8rem">Explore in Graph →</a>
+            <a href="#/graph?center=${encodeURIComponent(exploreId)}" class="btn ghost" style="padding:2px 10px;font-size:.8rem">Explore in Graph →</a>
           </div>
         </div>`;
     }).join("");
@@ -1115,6 +1183,16 @@
         </div>
       </section>`;
 
+    const ragBlock = r.rag_answer ? `
+        <div class="panel" style="border-left:4px solid var(--sage);margin-bottom:14px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <h3 style="margin:0;font-size:1.05rem;color:var(--sage-dark)">RAG Evidence-Grounded Synthesis</h3>
+            ${r.generator_used ? `<span class="badge ok">${esc(r.generator_used)}</span>` : ""}
+          </div>
+          <div class="answer-body">${md(displayAnswer(r.rag_answer))}</div>
+          ${r.rag_citations && r.rag_citations.length ? `<div class="cites" style="margin-top:10px">${r.rag_citations.map(c => `<span class="cite"><span class="id">${esc(c.chunk_id)}</span> ${esc(c.source_id || "")}${c.locator ? ` · ${esc(c.locator)}` : ""}</span>`).join("")}</div>` : ""}
+        </div>` : "";
+
     return `
       <div class="symptom-explorer">
         ${r.summary ? `
@@ -1122,6 +1200,7 @@
           <p class="lead" style="margin:0 0 8px 0;font-size:1.08rem">${esc(r.summary)}</p>
           <div class="sym-actions" style="margin-top:10px"></div>
         </div>` : ""}
+        ${ragBlock}
         ${s1}
         ${s2}
         ${s3}
@@ -1275,25 +1354,35 @@
         if (!b) return;
         $$("#herb-filters [data-q]").forEach(x => x.classList.toggle("active", x === b));
         $("#herb-q").value = b.dataset.q;
-        $("#herb-q").dispatchEvent(new Event("input"));
-        run();
+        executeHerbSearch(true);
       });
     }
 
     const hq = $("#herb-q");
     if (hq) enableAutoExpand(hq);
 
-    const run = debounce(async () => {
+    let lastHerbQuery = null;
+    async function executeHerbSearch(explicit = false) {
       const v = $("#herb-q").value.trim();
       const searchMsg = $("#herb-search-msg");
       const lifeSec = $("#lifestyle-search-section");
       const lifeOut = $("#lifestyle-search-out");
 
+      if (v.length === 1 && !explicit) {
+        abortKey("herbs");
+        abortKey("life_search");
+        if (searchMsg) searchMsg.innerHTML = `<p class="muted">Type at least 2 characters (or press Enter) to search herbs and classical passages.</p>`;
+        return;
+      }
+      if (!explicit && v === lastHerbQuery) return;
+      lastHerbQuery = v;
+
       if (!v) {
+        abortKey("life_search");
         if (searchMsg) searchMsg.innerHTML = `<p class="muted">Showing popular classical Ayurvedic medicinal plants. Enter any symptom, health concern, or plant name above to search.</p>`;
         if (lifeSec) lifeSec.hidden = true;
         try {
-          const r = await api("/api/herbs/search", { key: "herbs", params: { q: "Withania somnifera", limit: 12 } });
+          const r = await api("/api/herbs/search", { key: "herbs", cache: true, params: { q: "Withania somnifera", limit: 12 } });
           $("#herb-results").innerHTML = (r.results || []).map(h => `
             <button class="herb" data-id="${esc(h.id)}" style="cursor:pointer;text-align:left">
               <i>${esc(h.botanical_name)}</i><br>
@@ -1311,8 +1400,11 @@
 
       try {
         const [r, lifeR] = await Promise.all([
-          api("/api/herbs/search", { key: "herbs", params: { q: v, limit: 18 } }),
-          api("/api/lifestyle/search", { key: "life_search", params: { q: v, limit: 4 } }).catch(() => null)
+          api("/api/herbs/search", { key: "herbs", cache: true, params: { q: v, limit: 18 } }),
+          api("/api/lifestyle/search", { key: "life_search", cache: true, params: { q: v, limit: 4 } }).catch(err => {
+            if (err && err.name === "AbortError") throw err;
+            return null;
+          })
         ]);
 
         if (searchMsg) {
@@ -1370,15 +1462,15 @@
       } catch (e) {
         if (e.name !== "AbortError") $("#herb-results").innerHTML = `<div class="err">${esc(e.message)}</div>`;
       }
-    }, 240);
+    }
+    const run = debounce(() => executeHerbSearch(false), 320);
 
     $("#herb-q").addEventListener("input", run);
-    $("#herb-submit") && $("#herb-submit").addEventListener("click", run);
-    $("#herb-search-form") && $("#herb-search-form").addEventListener("submit", e => { e.preventDefault(); run(); });
+    $("#herb-submit") && $("#herb-submit").addEventListener("click", () => executeHerbSearch(true));
+    $("#herb-search-form") && $("#herb-search-form").addEventListener("submit", e => { e.preventDefault(); executeHerbSearch(true); });
     $("#herb-clear-btn") && $("#herb-clear-btn").addEventListener("click", () => {
       $("#herb-q").value = "";
-      $("#herb-q").dispatchEvent(new Event("input"));
-      run();
+      executeHerbSearch(true);
     });
 
     $("#herb-results").addEventListener("click", e => {
@@ -1391,8 +1483,7 @@
       if (banner) banner.hidden = true;
       location.hash = "#/herbs";
       $("#herb-q").value = "";
-      $("#herb-q").dispatchEvent(new Event("input"));
-      run();
+      executeHerbSearch(true);
     });
 
     // Lifestyle topic buttons
@@ -1415,12 +1506,16 @@
       }
     });
 
-    run();
+    executeHerbSearch(true);
   }
+  let activeHerbId = null;
   async function showHerb(id) {
-    const p = $("#herb-detail"); p.innerHTML = `<div class="skeleton"></div><div class="skeleton"></div>`;
+    const p = $("#herb-detail");
+    if (id === activeHerbId && p.innerHTML.trim() && !p.querySelector(".skeleton")) return;
+    p.innerHTML = `<div class="skeleton"></div><div class="skeleton"></div>`;
     try {
-      const d = await api("/api/herbs/" + encodeURIComponent(id), { key: "herb" });
+      const d = await api("/api/herbs/" + encodeURIComponent(id), { key: "herb", cache: true });
+      activeHerbId = id;
       p.innerHTML = `<p class="muted" style="margin:0">${esc(d.family || "")}</p><h2><i>${esc(d.botanical_name)}</i></h2>
         ${d.api_names.length ? `<p>${d.api_names.map(a => `<span class="seal" style="margin:0 6px 6px 0">${esc(a.replace(/_\d+$/, ""))}</span>`).join("")}${d.label_sa_deva ? `<span class="seal">${esc(d.label_sa_deva)} <span class="alt">${esc(d.label_kn_script_sanskrit || "")}</span></span>` : ""}</p><p><small>${esc(d.script_label_note || "")}</small></p>` : ""}
         <div class="notice">${esc(d.traditional_records_note)}</div>

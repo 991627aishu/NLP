@@ -21,6 +21,7 @@ import json
 import logging
 import pickle
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -56,15 +57,27 @@ class DenseRetriever:
         self.backend_warning: Optional[str] = None
         self._st_model = None
         self._embeddings: Optional[np.ndarray] = None
+        self._tfidf_lock = threading.Lock()
         from app.pipeline.gemini_provider import get_gemini_provider
         self.gemini_provider = get_gemini_provider()
 
-        # The TF-IDF index is always available (fallback + v1 reproducibility).
-        self._load_or_build()
         if self.requested_backend in ("gemini", "gemini_embeddings") or (self.requested_backend == "auto" and self.gemini_provider.is_available()):
+            self.chunks = self._read_chunks()
             self._try_init_gemini_embeddings()
-        elif self.requested_backend in ("auto", "sentence_transformers"):
-            self._try_init_sentence_transformers()
+            if self.backend_used != "gemini_embeddings" or self._embeddings is None:
+                self._ensure_tfidf()
+        else:
+            # The TF-IDF index is always available (fallback + v1 reproducibility).
+            self._ensure_tfidf()
+            if self.requested_backend in ("auto", "sentence_transformers"):
+                self._try_init_sentence_transformers()
+
+    def _ensure_tfidf(self) -> None:
+        if self.vectorizer is not None and self.doc_matrix is not None:
+            return
+        with self._tfidf_lock:
+            if self.vectorizer is None or self.doc_matrix is None:
+                self._load_or_build()
 
     # ── TF-IDF (v1) ──────────────────────────────────────────────────────────
     def _load_or_build(self) -> None:
@@ -202,6 +215,7 @@ class DenseRetriever:
                 else:
                     raise ValueError("Document embeddings not preloaded")
             except Exception:
+                self._ensure_tfidf()
                 tokens = [w for w in re.findall(r"\b[a-zA-Z0-9_ऀ-ॿಀ-೿\-]{2,}\b", query.lower())
                           if w not in QUESTION_STOPWORDS]
                 clean_query = " ".join(tokens) if tokens else query
@@ -213,6 +227,7 @@ class DenseRetriever:
             scores = (self._embeddings @ np.asarray(q, dtype=np.float32)[0]).astype(float)
             min_score = 0.05
         else:
+            self._ensure_tfidf()
             if self.vectorizer is None or self.doc_matrix is None:
                 return []
             # Filter out generic question/filler words for semantic scoring

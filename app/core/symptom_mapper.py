@@ -1021,31 +1021,59 @@ class EducationalSymptomMapper:
                 pass
 
         if kg_obj is not None and hasattr(kg_obj, "node_detail"):
+            seen_edges = set()
             for m in detected_mappings:
                 dosha_node = f"CONCEPT:{m['associated_dosha']}"
                 try:
                     det = kg_obj.node_detail(dosha_node)
                     if det:
+                        dosha_label = (det.get("node") or {}).get("label_en") or m["associated_dosha"]
                         for rel in det.get("outgoing", [])[:3]:
+                            other = rel.get("other") or {}
+                            tgt_id = other.get("id") or rel.get("target") or dosha_node
+                            tgt_label = other.get("label_en") or other.get("label_iast") or tgt_id
+                            rel_name = rel.get("relation") or "related_to"
+                            edge_key = (dosha_node, rel_name, tgt_id)
+                            if edge_key in seen_edges:
+                                continue
+                            seen_edges.add(edge_key)
                             kg_connections.append({
                                 "concept": m["associated_dosha"],
                                 "source_node": dosha_node,
-                                "relation": rel.get("relation"),
-                                "target_node": rel.get("target"),
-                                "target_label": rel.get("other", {}).get("label") or rel.get("target"),
-                                "target_type": rel.get("other", {}).get("type", "Concept"),
+                                "source_concept": dosha_label,
+                                "relation": rel_name,
+                                "relationship": rel_name,
+                                "target_node": tgt_id,
+                                "target_node_id": tgt_id,
+                                "target_concept": tgt_label,
+                                "target_label": tgt_label,
+                                "explore_node_id": tgt_id,
+                                "target_type": other.get("node_type", "Concept"),
                                 "review_status": rel.get("review_status", "grounded_by_code_text"),
                                 "direction": "outgoing",
                                 "locator": rel.get("locator", "")
                             })
                         for rel in det.get("incoming", [])[:3]:
+                            other = rel.get("other") or {}
+                            src_id = other.get("id") or rel.get("source") or dosha_node
+                            src_label = other.get("label_en") or other.get("label_iast") or src_id
+                            rel_name = rel.get("relation") or "related_to"
+                            edge_key = (src_id, rel_name, dosha_node)
+                            if edge_key in seen_edges:
+                                continue
+                            seen_edges.add(edge_key)
                             kg_connections.append({
                                 "concept": m["associated_dosha"],
-                                "source_node": rel.get("source"),
-                                "relation": rel.get("relation"),
+                                "source_node": src_id,
+                                "source_concept": src_label,
+                                "relation": rel_name,
+                                "relationship": rel_name,
                                 "target_node": dosha_node,
-                                "target_label": rel.get("other", {}).get("label") or rel.get("source"),
-                                "target_type": rel.get("other", {}).get("type", "Concept"),
+                                "target_node_id": dosha_node,
+                                "target_concept": dosha_label,
+                                "target_label": dosha_label,
+                                "explore_node_id": src_id,
+                                "target_type": other.get("node_type", "Concept"),
                                 "review_status": rel.get("review_status", "project_mapping_unreviewed"),
                                 "direction": "incoming",
                                 "locator": rel.get("locator", "")

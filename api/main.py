@@ -162,6 +162,11 @@ _ASK_CACHE: Dict[tuple, tuple] = {}
 _ASK_CACHE_LOCK = threading.Lock()
 _ASK_CACHE_TTL = 1800.0
 _ASK_CACHE_MAX = 128
+_RAG_SEMAPHORE = threading.BoundedSemaphore(max(1, int(os.environ.get("AYUR_MAX_CONCURRENT_RAG", "4"))))
+_RAG_SEMAPHORE_TIMEOUT = float(os.environ.get("AYUR_RAG_SEMAPHORE_TIMEOUT", "25.0"))
+_HEALTH_PROBE_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_HEALTH_PROBE_LOCK = threading.Lock()
+_HEALTH_PROBE_TTL = 30.0
 
 
 def _run_query(req: AskRequest) -> Dict[str, Any]:
@@ -177,8 +182,13 @@ def _run_query(req: AskRequest) -> Dict[str, Any]:
             return cached
 
     pipe = _need("pipeline")
-    r = pipe.process_query(req.query, system_mode=req.mode, target_lang=req.target_lang,
-                           enable_web_search=req.web_fallback, generator=req.generator)
+    if not _RAG_SEMAPHORE.acquire(timeout=_RAG_SEMAPHORE_TIMEOUT):
+        raise HTTPException(503, "The server is currently busy handling retrieval requests — please try again shortly.")
+    try:
+        r = pipe.process_query(req.query, system_mode=req.mode, target_lang=req.target_lang,
+                               enable_web_search=req.web_fallback, generator=req.generator)
+    finally:
+        _RAG_SEMAPHORE.release()
     out = {k: r.get(k) for k in (
         "raw_query", "system_mode", "detected_language", "target_language", "language_mode", "display_language", "tts_lang",
         "is_code_mixed", "code_mix_type", "segments", "active_components", "translation_meta", "detected_terms",
@@ -215,15 +225,31 @@ def _speak(text: str, lang: str, voice: str = "female") -> Dict[str, Any]:
 # ── endpoints ────────────────────────────────────────────────────────────────
 @app.get("/api/health")
 def health():
-    from app.voice import stt, tts
-    from app.pipeline.llm_generator import LLMGenerator
-    from app.pipeline.gemini_provider import get_gemini_provider
     pipe = STATE.get("pipeline")
     b = pipe.backend_info() if pipe else {}
     kg = STATE.get("kg")
-    tts_order = tts.available_backends()
-    gemini_health = get_gemini_provider().check_health()
-    llm_avail = LLMGenerator().available()
+    now = time.time()
+    probe = None
+    with _HEALTH_PROBE_LOCK:
+        if _HEALTH_PROBE_CACHE["data"] is not None and (now - _HEALTH_PROBE_CACHE["ts"]) < _HEALTH_PROBE_TTL:
+            probe = _HEALTH_PROBE_CACHE["data"]
+    if probe is None:
+        from app.voice import stt, tts
+        from app.pipeline.llm_generator import LLMGenerator
+        from app.pipeline.gemini_provider import get_gemini_provider
+        probe = {
+            "stt_status": stt.status(),
+            "tts_order": tts.available_backends(),
+            "gemini_health": get_gemini_provider().check_health(),
+            "llm_avail": LLMGenerator().available(),
+        }
+        with _HEALTH_PROBE_LOCK:
+            _HEALTH_PROBE_CACHE["ts"] = now
+            _HEALTH_PROBE_CACHE["data"] = probe
+    stt_status = probe["stt_status"]
+    tts_order = probe["tts_order"]
+    gemini_health = probe["gemini_health"]
+    llm_avail = probe["llm_avail"]
     return {
         "ok": pipe is not None, "startup_seconds": STATE.get("startup_seconds"),
         "backends": {
@@ -231,7 +257,7 @@ def health():
                           "note": b.get("translator_warning")},
             "embeddings": {"live": b.get("dense") in ("sentence_transformers", "gemini_embeddings"), "backend": b.get("dense"),
                            "model": b.get("dense_model"), "note": b.get("dense_warning")},
-            "stt": stt.status() | {"live": stt.status()["server_stt"]},
+            "stt": stt_status | {"live": stt_status["server_stt"]},
             "tts": {"live": tts_order[0] != "browser", "selected": tts_order[0], "configured": config.TTS_BACKEND, "chain": tts_order},
             "llm": llm_avail | {"live": llm_avail["available"]},
             "gemini": gemini_health,
@@ -332,6 +358,35 @@ def symptoms(req: SymptomRequest):
                             "dosha_node": f"CONCEPT:{m.get('associated_dosha')}",
                             "review_status": "project_mapping_unreviewed"})
     r["graph_links"] = related
+    if not r.get("abstained") and not r.get("is_emergency") and STATE.get("pipeline") is not None:
+        try:
+            rag = _run_query(AskRequest(
+                query=req.text,
+                mode="P2",
+                target_lang=req.target_lang,
+                web_fallback=False,
+                generator="llm" if (GENERATOR_BACKEND or "llm").lower() == "llm" else "extractive",
+            ))
+            if not rag.get("abstained") and rag.get("answer"):
+                r["rag_answer"] = rag["answer"]
+                r["rag_citations"] = rag.get("citations", [])
+                r["generator_used"] = rag.get("generator_used")
+                if not r.get("evidence") and rag.get("retrieved_passages"):
+                    r["evidence"] = [
+                        {
+                            "chunk_id": p.get("chunk_id", ""),
+                            "source_id": p.get("source_id", "Curated Classical Corpus"),
+                            "title": p.get("title", ""),
+                            "locator": p.get("locator", ""),
+                            "text": p.get("text", ""),
+                            "snippet": (p.get("text", "")[:240].strip().replace("\n", " ") + "..."),
+                            "relevance_score": round(min(1.0, float(p.get("rrf_score") or 0.0) * 25.0), 3),
+                            "rank": i,
+                        }
+                        for i, p in enumerate(rag.get("retrieved_passages", [])[:5], 1)
+                    ]
+        except Exception as e:
+            log.warning("Symptom RAG synthesis fallback (%s): %s", type(e).__name__, e)
     r["ok"] = True
     if r.get("reason") == "emergency_symptom_detected":
         lang = r.get("target_language", "en")

@@ -30,14 +30,37 @@ def _ver(mod: str) -> str:
 
 
 def file_sha256(path: Path) -> str:
+    """Return canonical LF-normalized SHA-256 of a text/JSONL file so CRLF vs LF checkouts match."""
     h = hashlib.sha256()
     try:
         with open(path, "rb") as f:
+            prev_cr = False
             for block in iter(lambda: f.read(1 << 20), b""):
-                h.update(block)
+                if prev_cr:
+                    block = b"\r" + block
+                    prev_cr = False
+                if block.endswith(b"\r"):
+                    prev_cr = True
+                    block = block[:-1]
+                h.update(block.replace(b"\r\n", b"\n"))
+            if prev_cr:
+                h.update(b"\r")
         return h.hexdigest()
     except OSError:
         return "missing"
+
+
+def _corpus_sha256_variants(path: Path) -> set[str]:
+    """Compute LF-normalized, raw, and CRLF-normalized SHA-256 digests for cross-OS compatibility."""
+    variants = {file_sha256(path)}
+    try:
+        raw = Path(path).read_bytes()
+        variants.add(hashlib.sha256(raw).hexdigest())
+        lf = raw.replace(b"\r\n", b"\n")
+        variants.add(hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest())
+    except OSError:
+        pass
+    return variants
 
 
 def make_stamp(corpus_path: Path, extra: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -56,7 +79,14 @@ def stamp_matches(stored: Dict[str, Any] | None, corpus_path: Path, keys=("sklea
     if not stored:
         return False
     current = make_stamp(corpus_path)
-    return all(stored.get(k) == current.get(k) for k in keys)
+    for k in keys:
+        if k == "corpus_sha256":
+            s_val = stored.get(k)
+            if s_val != current.get(k) and s_val not in _corpus_sha256_variants(corpus_path):
+                return False
+        elif stored.get(k) != current.get(k):
+            return False
+    return True
 
 
 def backup_once(path: Path) -> Path | None:
