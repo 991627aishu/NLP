@@ -1528,7 +1528,7 @@
           <div class="stage-flow" id="stage-buttons" role="group" aria-label="Pipeline Stages">
             ${stages.map((st, i) => `
               <button type="button" class="stage-btn${i === 0 ? " active" : ""}" data-stage-id="${st.id}">
-                <span class="stage-num">${st.step}</span>
+                <span class="stage-num">${st.step ?? (i + 1)}</span>
                 <span>${esc(st.name)}</span>
               </button>
             `).join("")}
@@ -1635,10 +1635,11 @@
         $$("#stage-buttons .stage-btn").forEach(b => b.classList.toggle("active", b.dataset.stageId === stage.id));
         const insp = $("#arch-inspector");
         const statusClass = stage.status?.includes("Active") ? "ok" : (stage.status?.includes("Enforced") ? "seal" : "warn");
+        const stageNum = stage.step ?? (stages.indexOf(stage) + 1);
         insp.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:8px;margin-bottom:12px">
             <div>
-              <span class="badge" style="background:var(--forest);color:#fff">Stage ${stage.step} of 11</span>
+              <span class="badge" style="background:var(--forest);color:#fff">Stage ${stageNum} of ${stages.length}</span>
               <h3 style="margin:4px 0 0 0;font-size:1.2rem">${esc(stage.name)}</h3>
             </div>
             <span class="status-pill ${statusClass}">${esc(stage.status || "Active")}</span>
@@ -1648,8 +1649,8 @@
             <div><small class="muted">Responsible Module / Code</small><br><code class="mono" style="font-size:.82rem">${esc(stage.module)}</code></div>
             <div><small class="muted">Input Contract</small><br><span style="font-size:.88rem">${esc(stage.input)}</span></div>
             <div><small class="muted">Output Contract</small><br><span style="font-size:.88rem">${esc(stage.output)}</span></div>
-            <div><small class="muted">Active Neural Backend</small><br><strong style="font-size:.88rem">${esc(stage.backend)}</strong></div>
-            <div><small class="muted">Fallback Strategy</small><br><span style="font-size:.88rem">${esc(stage.fallback)}</span></div>
+            <div><small class="muted">Active Neural Backend</small><br><strong style="font-size:.88rem">${esc(stage.backend || stage.active_backend || "—")}</strong></div>
+            <div><small class="muted">Fallback Strategy</small><br><span style="font-size:.88rem">${esc(stage.fallback || stage.fallback_backend || "—")}</span></div>
             <div><small class="muted">Key Limitations / Caveats</small><br><span style="font-size:.88rem;color:var(--ink-2)">${esc(stage.limitations || "None noted")}</span></div>
           </div>
         `;
